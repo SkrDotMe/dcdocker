@@ -68,6 +68,16 @@ def select(name):
     check(f"select {name}", lambda s: f"Containers 1/" in s and f"{name}: " in s)
 
 
+def usage_rows(s):
+    """The container names in the usage panel, from top to bottom."""
+    lines = s.splitlines()
+    top = next((i for i, l in enumerate(lines) if "─Usage by" in l), None)
+    if top is None:
+        return []
+    col = lines[top].index("─Usage by")
+    return [l[col:].split()[0] for l in lines[top + 1:-2] if l[col:].split()]
+
+
 tmux("kill-server")
 tmux("new-session", "-d", "-s", "t", "-x", "130", "-y", "40",
      f"TERM=tmux-256color {binary} -H {sock} 2>{log}; echo exit=$?; sleep 60")
@@ -75,6 +85,21 @@ tmux("new-session", "-d", "-s", "t", "-x", "130", "-y", "40",
 check("lists", has("shop-web-1", "shop-db-1", "old-job", "nginx:latest", "ghcr.io/acme/app:v1",
                    "<none> 222222222222", "shop_data", "shop_default", "2/2 running", "8080>80/tcp", "99.1-mock"))
 check("port shown once", lambda s: s.count("8080>80/tcp") == 1)
+
+# usage panel
+check("usage panel, by CPU", lambda s: usage_rows(s) == ["shop-db-1", "noshell", "shop-web-1", "ttybox"]
+      or usage_rows(s) == ["shop-db-1", "shop-web-1", "noshell", "ttybox"])
+check("usage numbers", lambda s: re.search(r"shop-db-1 +100\.0% █+ +\d+MiB █", s) and re.search(r"ttybox +2\.5% \S+ +7\d\dMiB █+", s))
+check("usage total", lambda s: re.search(r"total 15[23]% of 400%, [\d.]+(MiB|GiB) of 8\.0GiB", s))
+keys("m")
+check("usage panel, by memory", lambda s: "Usage by memory" in s and usage_rows(s)[:2] == ["ttybox", "shop-db-1"])
+row, line = next((i, l) for i, l in enumerate(screen().splitlines()) if re.search(r"ttybox +2\.5%", l))
+text(f"\x1b[<0;{line.index('ttybox', 45) + 1};{row + 1}M")
+check("click selects the container", has("ttybox: Up", "login:"))
+keys("m")
+check("usage panel hidden", lambda s: "Usage by" not in s and world.stats_streams == 0)
+keys("m")
+check("usage panel back", lambda s: "Usage by CPU" in s and len(usage_rows(s)) == 4 and world.stats_streams == 4)
 
 # logs
 select("shop-web-1")
@@ -107,6 +132,7 @@ check("tabs wrap around", has("generation 0"))
 keys("s")
 check("stop", lambda s: called("POST", f"/containers/{cid('shop-web-1')}/stop")(s) and "Exited (137)" in s)
 check("project count", has("1/2 running"))
+check("stopped container leaves the usage panel", lambda s: "shop-web-1" not in usage_rows(s) and len(usage_rows(s)) == 3)
 keys("u")
 check("logs reconnect after start", has("generation 2", "tick 2"), 10)
 keys("p")
@@ -198,16 +224,45 @@ text(f"\x1b[<0;5;{row + 3}M")
 check("mouse click", has("Name: shop_default"))
 
 # window sizes
-for x, y in ((80, 24), (60, 15), (41, 10), (30, 5), (200, 60)):
+for x, y in ((75, 23), (80, 24), (60, 15), (41, 10), (30, 5), (200, 60)):
     tmux("resize-window", "-t", "t", "-x", str(x), "-y", str(y))
+    check(f"usage panel at {x}x{y}", lambda s: ("Usage by" in s) == (x >= 75 and y >= 23))
     check(f"size {x}x{y}", lambda s: ("too small" in s) if x < 40 else ("Networks" in s and "Confirm" not in s))
 keys("?")
 check("help", has("open a shell in the container"))
 keys("x")
 
+# changes come from the event stream, not from polling
+time.sleep(1.5)
+lists = world.lists
+for _ in range(50):
+    world.emit("container", "exec_start: /bin/check", "exec_die", "top")
+time.sleep(3)
+check("no needless polling", lambda s: world.lists - lists <= 1, 0)
+gone = world.containers.pop(2)  # no request to the daemon, only an event
+world.emit("container", "destroy")
+check("an event updates the list at once", lambda s: f" {gone['name']} " not in s, 1)
+world.containers.insert(2, gone)
+world.emit("container", "create")
+check("and again", lambda s: gone["name"] in s, 1)
+time.sleep(1)
+lists = world.lists
+for _ in range(300):
+    world.emit("container", "start")
+    time.sleep(0.003)
+time.sleep(1.5)
+check("bursts of events are joined", lambda s: 1 <= world.lists - lists <= 5, 0)
+
+# more containers than rows
+world.containers += [mock_docker.container(f"{i:08x}", f"extra-{i:02}", "alpine", "running", "Up 1 second") for i in range(40)]
+check("many containers", lambda s: re.search(r"\+ \d\d more +\d+\.\d%|\+ \d\d more +\d+%", s) and world.stats_streams >= 44, 12)
+del world.containers[-40:]
+check("and gone again", lambda s: "more" not in s and world.stats_streams <= 5, 12)
+
 # the daemon goes away and comes back
 keys("2")
 check("log before", has("row 0019999"))
+server.closing = True
 server.shutdown()
 server.server_close()
 os.unlink(sock)
@@ -215,6 +270,18 @@ check("daemon gone", has("No such file or directory"), 8)
 server = mock_docker.serve(sock)
 check("daemon back, logs resume", lambda s: "old-job" in s and "row 0019999" in s and "connection closed" not in s
       and "No such file" not in s, 15)
+
+# a daemon without events: fall back to polling
+server.closing = True
+server.shutdown()
+server.server_close()
+os.unlink(sock)
+check("daemon gone again", has("No such file or directory"), 8)
+server = mock_docker.serve(sock, events=False)
+world = server.world
+check("polling works", lambda s: "old-job" in s and "No such file" not in s and world.lists >= 2, 15)
+del world.containers[2]
+check("polling notices changes", lambda s: "old-job" not in s, 4)
 
 keys("q")
 check("clean exit", has("exit=0"))

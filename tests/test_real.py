@@ -125,8 +125,17 @@ try:
     check("lists", has("dcdocker-test-web", "dcdocker-test-failed", "alpine:latest", "dcdocker-test-data", "dcdocker-test-net",
                        "2/2 running", "18080>80/tcp", f"Docker {server}"))
 
+    check("usage panel", lambda s: re.search(r"─Usage by CPU─.*\n[^\n]*test-burn +[45]\d\.\d% █+", s), 15)
+    mem = int(docker("info", "-f", "{{.MemTotal}}")) / 2 ** 30
+    ncpu = docker("info", "-f", "{{.NCPU}}")
+    check("usage total", has(f"% of {ncpu}00%", f"of {mem:.1f}GiB"))
+    print("     " + "\n     ".join(l[46:] for l in screen().splitlines()[-13:-1]))
+
     select("2", "test-web")
-    check("logs, both streams", has("green ä€😀", "to-stderr", "tick 5"))
+    check("logs", has("tick 5"))
+    keys("Enter", "g")  # the first lines may have scrolled away
+    check("logs, both streams", has("green ä€😀", "to-stderr"))
+    keys("G", "Escape")
     keys("]")
     check("stats", lambda s: re.search(r"CPU +[\d.]+%  \(\d+ CPUs\)", s) and re.search(r"Memory +\S+iB / \S+iB", s))
     keys("]")

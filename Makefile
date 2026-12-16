@@ -2,8 +2,8 @@ CC      ?= cc
 CFLAGS  ?= -O2 -g
 WARN     = -Wall -Wextra -Wpedantic -Wshadow -Wstrict-prototypes -Wmissing-prototypes
 PREFIX  ?= /usr/local
-SRC      = src/main.c src/term.c src/docker.c src/util.c
-HDR      = src/term.h src/docker.h src/util.h
+SRC      = src/main.c src/term.c src/docker.c src/usage.c src/util.c
+HDR      = src/term.h src/docker.h src/usage.h src/util.h
 
 dcdocker: $(SRC) $(HDR)
 	$(CC) -std=c11 -D_GNU_SOURCE $(WARN) $(CFLAGS) -o $@ $(SRC) $(LDFLAGS)

@@ -16,6 +16,7 @@ struct Req {
 
     /* free for the caller */
     int tag;
+    void *ctx;
     char *label; /* freed with the request */
 
     /* internal */

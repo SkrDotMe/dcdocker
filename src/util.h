@@ -10,6 +10,8 @@ void *xrealloc(void *p, size_t n);
 void *xcalloc(size_t n, size_t size);
 char *xstrdup(const char *s); /* NULL is treated as "" */
 int64_t now_ms(void);         /* monotonic clock */
+int clampi(int v, int lo, int hi); /* lo wins if hi < lo */
+void human(double bytes, bool binary, char *out, size_t n); /* "1.2GiB", "1.3GB" */
 
 /* p is always NUL-terminated once anything has been added. */
 typedef struct {
@@ -40,6 +42,10 @@ typedef struct Json {
 /* text must be NUL-terminated. Returns NULL on malformed input. */
 Json *json_parse(const char *text);
 void json_free(Json *j);
+
+/* Cut the next complete line off a stream of JSON objects and parse it. Lines
+ * without the given key are skipped. Returns NULL when no line is left. */
+Json *json_next_line(Buf *stream, const char *key);
 
 /* These accept NULL and wrong types, so lookups can be chained. */
 Json *json_get(const Json *obj, const char *key);

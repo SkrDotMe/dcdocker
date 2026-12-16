@@ -15,6 +15,7 @@
 
 #include "docker.h"
 #include "term.h"
+#include "usage.h"
 #include "util.h"
 
 #define VERSION "0.1.0"
@@ -53,6 +54,9 @@ typedef struct {
     int nvis, sel, top;
     char filter[64];
     bool loading;
+    bool stale;      /* changed while it was being loaded */
+    int64_t due;     /* when to load it again */
+    int64_t sent;    /* when the latest request was sent */
     int x, y, w, h; /* as last drawn, for the mouse */
 } Panel;
 
@@ -95,12 +99,15 @@ static struct {
     Buf sbuf;         /* unfinished stats object */
     Sample hist[HISTORY];
     int nhist;
-    double prev_cpu, prev_sys;
+    CpuPrev prev;
     char stat[6][128];
 } M;
 
 static int64_t main_due;   /* when to load the new selection, 0 = never */
-static int64_t refresh_at, slow_refresh_at;
+static Req *events;        /* the event stream of the daemon */
+static bool events_live;   /* it is open, so changes are noticed without polling */
+static int64_t events_due; /* when to try to open it again */
+static Buf events_buf;
 static bool dirty = true;
 static bool quit;
 
@@ -135,11 +142,6 @@ static const Style S_NORMAL = {0}, S_DIM = {.attr = A_DIM}, S_BOLD = {.attr = A_
                    S_GREEN = {.fg = COL(2)}, S_YELLOW = {.fg = COL(3)},
                    S_CYAN = {.fg = COL(6)};
 
-static int clampi(int v, int lo, int hi)
-{
-    return v > hi ? (hi < lo ? lo : hi) : v < lo ? lo : v;
-}
-
 static void __attribute__((format(printf, 2, 3))) message(bool err, const char *fmt, ...)
 {
     va_list ap;
@@ -149,19 +151,6 @@ static void __attribute__((format(printf, 2, 3))) message(bool err, const char *
     msg_err = err;
     msg_until = now_ms() + (err ? 8000 : 4000);
     dirty = true;
-}
-
-static void human(double v, bool binary, char *out, size_t n)
-{
-    static const char *const si[] = {"B", "kB", "MB", "GB", "TB", "PB"};
-    static const char *const bi[] = {"B", "KiB", "MiB", "GiB", "TiB", "PiB"};
-    double k = binary ? 1024 : 1000;
-    int i = 0;
-    while (v >= k && i < 5) {
-        v /= k;
-        i++;
-    }
-    snprintf(out, n, i && v < 100 ? "%.1f%s" : "%.0f%s", v, (binary ? bi : si)[i]);
 }
 
 /* ---- right-hand side: lines ---- */
@@ -266,30 +255,7 @@ static void on_log_data(Req *r, const char *p, size_t n)
 
 static void stats_sample(const Json *j)
 {
-    const Json *cpu = json_get(j, "cpu_stats"), *mem = json_get(j, "memory_stats");
-    const Json *usage = json_get(cpu, "cpu_usage"), *ms = json_get(mem, "stats");
-    double total = json_num(json_get(usage, "total_usage"), 0);
-    double sys = json_num(json_get(cpu, "system_cpu_usage"), 0);
-    double ncpu = json_num(json_get(cpu, "online_cpus"), 0);
-    if (ncpu <= 0)
-        for (const Json *c = json_get(usage, "percpu_usage"); c; c = NULL)
-            for (const Json *e = c->child; e; e = e->next)
-                ncpu++;
-    double pct = 0;
-    bool have = M.prev_sys > 0 && sys > M.prev_sys;
-    if (have && total >= M.prev_cpu)
-        pct = (total - M.prev_cpu) / (sys - M.prev_sys) * (ncpu > 0 ? ncpu : 1) * 100;
-    M.prev_cpu = total;
-    M.prev_sys = sys;
-
-    /* Like "docker stats", leave the reclaimable page cache out. */
-    double used = json_num(json_get(mem, "usage"), 0);
-    double cache = json_num(json_get(ms, "total_inactive_file"),
-                            json_num(json_get(ms, "inactive_file"), 0));
-    if (cache < used)
-        used -= cache;
-    double limit = json_num(json_get(mem, "limit"), 0);
-
+    Reading v = stats_read(j, &M.prev);
     double rx = 0, tx = 0, rd = 0, wr = 0;
     const Json *nets = json_get(j, "networks");
     for (const Json *c = nets ? nets->child : NULL; c; c = c->next) {
@@ -299,22 +265,22 @@ static void stats_sample(const Json *j)
     const Json *io = json_get(json_get(j, "blkio_stats"), "io_service_bytes_recursive");
     for (const Json *c = io ? io->child : NULL; c; c = c->next) {
         const char *op = json_str(json_get(c, "op"), "");
-        double v = json_num(json_get(c, "value"), 0);
+        double bytes = json_num(json_get(c, "value"), 0);
         if (*op == 'r' || *op == 'R')
-            rd += v;
+            rd += bytes;
         else if (*op == 'w' || *op == 'W')
-            wr += v;
+            wr += bytes;
     }
 
     char a[32], b[32];
-    if (have)
-        snprintf(M.stat[0], sizeof *M.stat, "%.2f%%  (%.0f CPUs)", pct, ncpu);
+    if (v.have_cpu)
+        snprintf(M.stat[0], sizeof *M.stat, "%.2f%%  (%.0f CPUs)", v.cpu, v.ncpu);
     else
         snprintf(M.stat[0], sizeof *M.stat, "measuring...");
-    human(used, true, a, sizeof a);
-    human(limit, true, b, sizeof b);
+    human(v.mem, true, a, sizeof a);
+    human(v.limit, true, b, sizeof b);
     snprintf(M.stat[1], sizeof *M.stat, "%s / %s  (%.1f%%)", a, b,
-             limit > 0 ? used / limit * 100 : 0);
+             v.limit > 0 ? v.mem / v.limit * 100 : 0);
     human(rx, false, a, sizeof a);
     human(tx, false, b, sizeof b);
     snprintf(M.stat[2], sizeof *M.stat, "%s in / %s out", a, b);
@@ -324,10 +290,10 @@ static void stats_sample(const Json *j)
     snprintf(M.stat[4], sizeof *M.stat, "%.0f",
              json_num(json_get(json_get(j, "pids_stats"), "current"), 0));
 
-    if (have) {
+    if (v.have_cpu) {
         if (M.nhist == HISTORY)
             memmove(M.hist, M.hist + 1, --M.nhist * sizeof *M.hist);
-        M.hist[M.nhist++] = (Sample){pct, used};
+        M.hist[M.nhist++] = (Sample){v.cpu, v.mem};
     }
     dirty = true;
 }
@@ -336,15 +302,10 @@ static void on_stats_data(Req *r, const char *p, size_t n)
 {
     (void)r;
     buf_add(&M.sbuf, p, n);
-    char *nl;
-    while (M.sbuf.len && (nl = memchr(M.sbuf.p, '\n', M.sbuf.len))) {
-        size_t k = (size_t)(nl - M.sbuf.p) + 1;
-        *nl = 0;
-        Json *j = json_parse(M.sbuf.p);
-        if (j && json_get(j, "cpu_stats"))
-            stats_sample(j);
+    Json *j;
+    while ((j = json_next_line(&M.sbuf, "cpu_stats"))) {
+        stats_sample(j);
         json_free(j);
-        buf_consume(&M.sbuf, k);
     }
 }
 
@@ -567,7 +528,7 @@ static void main_open(void)
     M.tty = M.cr[0] = M.cr[1] = false;
     M.fhn = M.fleft = 0;
     M.nhist = 0;
-    M.prev_cpu = M.prev_sys = 0;
+    M.prev = (CpuPrev){0};
     memset(M.stat, 0, sizeof M.stat);
     buf_reset(&M.part[0]);
     buf_reset(&M.part[1]);
@@ -592,7 +553,7 @@ static void main_open(void)
         main_request();
 }
 
-/* Called after every container refresh: follow state changes. */
+/* Called when the container list has been loaded: follow state changes. */
 static void main_update(void)
 {
     Item *it = cur_item();
@@ -607,15 +568,23 @@ static void main_update(void)
     bool changed = strcmp(M.state, it->state) != 0;
     if (M.tab == T_LOGS || M.tab == T_STATS) {
         /* These streams end when the container stops. Reconnect when it runs
-         * again, but after an error only when something has changed. */
+         * again, but after an error only when something has changed. A list
+         * that was requested before the end does not tell that yet. */
         if (M.ended && !strcmp(it->state, "running") && (M.retry || changed) &&
-            now_ms() - M.end_time > 1000)
+            panels[P_CONT].sent > M.end_time)
             main_open();
     } else if (changed) {
         main_open();
-    } else if (M.tab == T_TOP && M.ended && M.ok) {
-        main_request(); /* keeps the scroll position */
     }
+}
+
+/* When to load the process list again, or 0 if it is not on the screen. */
+static int64_t top_due(void)
+{
+    Item *it = cur_item();
+    bool shown = cur == P_CONT && M.kind == cur && M.tab == T_TOP && it && M.id &&
+                 !strcmp(M.id, it->id) && !main_due;
+    return shown && M.ended && M.ok ? M.end_time + 2000 : 0;
 }
 
 /* ---- lists ---- */
@@ -758,11 +727,58 @@ static void update_projects(void)
     set_items(&panels[P_PROJ], v, n);
 }
 
+static int left_width(void)
+{
+    return clampi(term_w / 3, 20, 60);
+}
+
+/* Keep the usage panel in step with the container list. */
+static void sync_usage(void)
+{
+    Panel *p = &panels[P_CONT];
+    usage_begin();
+    if (usage_wanted(term_h - 1, term_w - left_width()))
+        for (int i = 0; i < p->n; i++)
+            if (is_running(p->v[i].state))
+                usage_add(p->v[i].id, p->v[i].name);
+    usage_end();
+}
+
+/* Something changed: load the list soon, but join bursts of changes. */
+static void touch(int p)
+{
+    Panel *l = &panels[p];
+    int64_t now = now_ms(), t = now + 150;
+    if (t < l->sent + 500)
+        t = l->sent + 500;
+    l->stale = l->loading;
+    if (t < l->due)
+        l->due = t;
+}
+
+/* The next load after a finished one. Events tell about changes, so it is only
+ * for what they do not cover, such as the text "Up 5 minutes". Listing is
+ * surprisingly heavy for the daemon, so a slow answer makes the pause longer. */
+static void schedule_list(int p)
+{
+    Panel *l = &panels[p];
+    int64_t now = now_ms();
+    if (!events_live)
+        l->due = now + (p == P_CONT ? 2000 : 10000);
+    else if (p == P_CONT)
+        l->due = now + clampi((int)(now - l->sent) * 200, 5000, 30000);
+    else
+        l->due = now + 60000;
+    if (l->stale)
+        touch(p);
+}
+
 static void on_list(Req *r)
 {
     Panel *p = &panels[r->tag];
     char e[256];
     p->loading = false;
+    schedule_list(r->tag);
     if (r->err[0] || r->status != 200) {
         req_error(r, e, sizeof e);
         message(true, "%s", e);
@@ -825,14 +841,20 @@ static void on_list(Req *r)
     if (r->tag == P_CONT) {
         update_projects();
         main_update();
+        sync_usage();
     }
 }
 
 static void refresh(int p)
 {
-    if (!list_paths[p] || panels[p].loading)
+    Panel *l = &panels[p];
+    if (!list_paths[p])
         return;
-    panels[p].loading = true;
+    l->stale = l->loading;
+    if (l->loading)
+        return;
+    l->loading = true;
+    l->sent = now_ms();
     req_new("GET", list_paths[p], NULL, NULL, on_list)->tag = p;
 }
 
@@ -840,8 +862,6 @@ static void refresh_all(void)
 {
     for (int i = 0; i < NP; i++)
         refresh(i);
-    refresh_at = now_ms() + 2000;
-    slow_refresh_at = now_ms() + 10000;
 }
 
 static void on_version(Req *r)
@@ -853,6 +873,75 @@ static void on_version(Req *r)
     api_version = strtod(json_str(json_get(j, "ApiVersion"), "0"), NULL);
     json_free(j);
     dirty = true;
+}
+
+static void on_info(Req *r)
+{
+    if (r->err[0] || r->status != 200)
+        return;
+    Json *j = json_parse(r->body.p);
+    usage_set_host(json_num(json_get(j, "NCPU"), 0), json_num(json_get(j, "MemTotal"), 0));
+    json_free(j);
+}
+
+static void ask_daemon_info(void)
+{
+    req_new("GET", "/version", NULL, NULL, on_version);
+    req_new("GET", "/info", NULL, NULL, on_info);
+}
+
+/* ---- events ---- */
+
+static void on_event(Req *r, const char *p, size_t n)
+{
+    (void)r;
+    /* Container events that do not change the list. Some are caused by health
+     * checks or by this program itself, so they would come all the time. */
+    static const char *const ignore[] = {
+        "exec_", "top", "attach", "detach", "resize", "export", "archive-path", "extract-to-dir",
+    };
+    static const char *const types[NP] = {NULL, "container", "image", "volume", "network"};
+    Json *j;
+    buf_add(&events_buf, p, n);
+    while ((j = json_next_line(&events_buf, "Type"))) {
+        const char *type = json_str(json_get(j, "Type"), "");
+        const char *action = json_str(json_get(j, "Action"), "");
+        bool skip = !strcmp(type, "volume") ? strstr(action, "mount") != NULL
+                  : !strcmp(type, "network") && strstr(action, "connect") != NULL;
+        if (!strcmp(type, "container"))
+            for (size_t i = 0; i < sizeof ignore / sizeof *ignore; i++)
+                skip |= !strncmp(action, ignore[i], strlen(ignore[i]));
+        for (int i = 0; i < NP && !skip; i++)
+            if (types[i] && !strcmp(type, types[i]))
+                touch(i);
+        json_free(j);
+    }
+}
+
+static void on_events_done(Req *r)
+{
+    (void)r;
+    events = NULL;
+    events_due = now_ms() + 2000;
+    if (!version[0])
+        ask_daemon_info();
+}
+
+/* Keep the stream open. While it is closed, the lists are polled instead. */
+static void check_events(int64_t now)
+{
+    if (!events && now >= events_due) {
+        buf_reset(&events_buf);
+        events = req_new("GET", "/events", NULL, on_event, on_events_done);
+    }
+    bool live = events && events->status == 200;
+    if (live == events_live)
+        return;
+    events_live = live;
+    if (live)
+        ask_daemon_info(); /* it may be a different version after a restart */
+    for (int i = 0; i < NP; i++)
+        touch(i); /* something may have happened while nobody was listening */
 }
 
 /* ---- actions ---- */
@@ -874,7 +963,10 @@ static void on_action(Req *r)
         }
         json_free(j);
     }
-    refresh_all();
+    /* Usually an event has already told about the change. This is for failed
+     * actions, which often mean that the list was out of date. */
+    touch(r->tag);
+    touch(P_CONT);
 }
 
 static void send_action(int panel, int verb, const char *id, const char *name, bool force)
@@ -897,6 +989,7 @@ static void send_action(int panel, int verb, const char *id, const char *name, b
     }
     Req *r = req_new(verb == V_REMOVE ? "DELETE" : "POST", path.p, NULL, NULL, on_action);
     r->label = label.p;
+    r->tag = panel;
     message(false, "%s...", label.p);
     buf_free(&path);
 }
@@ -1118,6 +1211,7 @@ static void run_shell(void)
             message(true, "shell in %s: %s", name, err);
         } else {
             main_close();
+            usage_pause(); /* nobody would read the streams meanwhile */
             term_suspend();
             printf("\r\n[dcdocker] shell in %s - exit with \"exit\" or Ctrl-D\r\n", name);
             fflush(stdout);
@@ -1137,7 +1231,7 @@ static void run_shell(void)
             if (!typed && (code == 126 || code == 127))
                 message(true, "%s has no working /bin/sh (exit code %d)", name, code);
             schedule_main(0);
-            refresh_all();
+            refresh_all(); /* also reopens the streams of the usage panel */
         }
         json_free(j);
     }
@@ -1349,6 +1443,7 @@ static const char *const help[] = {
     "d                remove the selected item (asks first)",
     "b                prune: remove everything unused (asks first)",
     "e                hide or show stopped containers",
+    "m                usage panel: by CPU, by memory, hidden",
     "R                refresh now",
     "q, Ctrl-C        quit",
 };
@@ -1408,7 +1503,7 @@ static void draw(void)
         scr_flush();
         return;
     }
-    int lw = clampi(term_w / 3, 20, 60), avail = term_h - 1, h[NP], used = 0;
+    int lw = left_width(), avail = term_h - 1, h[NP], used = 0;
     if (avail >= 22) {
         /* Projects take what they need, containers get a double share. */
         h[P_PROJ] = clampi(panels[P_PROJ].nvis + 2, 3, 6);
@@ -1423,7 +1518,12 @@ static void draw(void)
         draw_panel(i, 0, used, lw, h[i]);
         used += h[i];
     }
-    draw_main(lw, 0, term_w - lw, avail);
+    int uh = usage_height(avail, term_w - lw);
+    draw_main(lw, 0, term_w - lw, avail - uh);
+    if (uh) {
+        const Item *it = cur == P_CONT ? cur_item() : NULL;
+        usage_draw(lw, avail - uh, term_w - lw, uh, it ? it->id : NULL);
+    }
     draw_status(term_h - 1);
     if (mode == MODE_CONFIRM) {
         const char *l[] = {pending.text, "", "y: yes   any other key: no"};
@@ -1480,6 +1580,21 @@ static void set_filter(const char *s)
     update_vis(p);
 }
 
+/* Select a container by id, also when a filter hides it now. */
+static void select_container(const char *id)
+{
+    Panel *p = &panels[P_CONT];
+    select_panel(P_CONT);
+    for (int pass = 0; pass < 2; pass++) {
+        for (int i = 0; i < p->nvis; i++)
+            if (!strcmp(p->v[p->vis[i]].id, id)) {
+                select_row(i);
+                return;
+            }
+        set_filter("");
+    }
+}
+
 static void mouse(const Event *e)
 {
     int wheel = e->key == K_WHEELUP ? -1 : e->key == K_WHEELDOWN ? 1 : 0;
@@ -1492,6 +1607,12 @@ static void mouse(const Event *e)
             select_row(p->sel + wheel);
         else if (e->y > p->y && e->y < p->y + p->h - 1 && p->top + e->y - p->y - 1 < p->nvis)
             select_row(p->top + e->y - p->y - 1);
+        return;
+    }
+    if (usage_hit(e->x, e->y)) {
+        const char *id = usage_id_at(e->x, e->y);
+        if (id && !wheel)
+            select_container(id);
         return;
     }
     if (wheel) {
@@ -1596,6 +1717,10 @@ static void handle_key(const Event *e)
         update_vis(&panels[P_CONT]);
         message(false, "Stopped containers are %s", hide_stopped ? "hidden" : "shown");
         break;
+    case 'm':
+        message(false, "%s", usage_cycle());
+        sync_usage();
+        break;
     case 'E': run_shell(); break;
     case 'u': case 's': case 'r': case 'p': case 'K': case 'd': case 'b': action_key(k); break;
     }
@@ -1625,21 +1750,47 @@ static void usage(FILE *f)
 
 static void timers(int64_t now)
 {
-    if (now >= refresh_at) {
-        refresh(P_CONT);
-        refresh_at = now + 2000;
-    }
-    if (now >= slow_refresh_at) {
-        refresh_all();
-        if (!version[0])
-            req_new("GET", "/version", NULL, NULL, on_version);
-    }
+    check_events(now);
+    for (int i = 0; i < NP; i++)
+        if (list_paths[i] && !panels[i].loading && now >= panels[i].due)
+            refresh(i);
     if (main_due && now >= main_due)
         main_open();
+    int64_t top = top_due();
+    if (top && now >= top)
+        main_request(); /* keeps the scroll position */
     if (msg[0] && now >= msg_until) {
         msg[0] = 0;
         dirty = true;
     }
+}
+
+static void sooner(int64_t *wake, int64_t t)
+{
+    if (t < *wake)
+        *wake = t;
+}
+
+/* When the main loop has something to do even if nothing happens. */
+static int64_t next_wake(int64_t now, int64_t last_draw)
+{
+    int64_t wake = now + 60000;
+    if (!events)
+        sooner(&wake, events_due);
+    for (int i = 0; i < NP; i++)
+        if (list_paths[i] && !panels[i].loading)
+            sooner(&wake, panels[i].due);
+    if (main_due)
+        sooner(&wake, main_due);
+    if (top_due())
+        sooner(&wake, top_due());
+    if (msg[0])
+        sooner(&wake, msg_until);
+    if (dirty)
+        sooner(&wake, last_draw + 33);
+    if (term_input_pending())
+        sooner(&wake, now + 30);
+    return reqs_failed_pending() || wake < now ? now : wake;
 }
 
 int main(int argc, char **argv)
@@ -1693,34 +1844,21 @@ int main(int argc, char **argv)
     struct pollfd *fds = NULL;
     int cap = 0;
     int64_t last_draw = 0;
-    req_new("GET", "/version", NULL, NULL, on_version);
-    refresh_all();
     while (!quit) {
         int64_t now = now_ms();
         timers(now);
+        dirty |= usage_changed();
         if (dirty && now - last_draw >= 33) {
             dirty = false; /* at most about 30 frames a second */
             draw();
             last_draw = now;
         }
-        int64_t wake = refresh_at;
-        if (main_due && main_due < wake)
-            wake = main_due;
-        if (msg[0] && msg_until < wake)
-            wake = msg_until;
-        if (dirty && last_draw + 33 < wake)
-            wake = last_draw + 33;
-        if (term_input_pending() && now + 30 < wake)
-            wake = now + 30;
-        if (reqs_failed_pending() || wake < now)
-            wake = now;
-
         if (cap < 16)
             fds = xrealloc(fds, (size_t)(cap = 16) * sizeof *fds);
         fds[0] = (struct pollfd){STDIN_FILENO, POLLIN, 0};
         fds[1] = (struct pollfd){sig_pipe[0], POLLIN, 0};
         int n = reqs_fill(&fds, &cap, 2);
-        int got = poll(fds, (nfds_t)n, (int)(wake - now));
+        int got = poll(fds, (nfds_t)n, (int)(next_wake(now, last_draw) - now));
         if (got < 0) {
             if (errno == EINTR)
                 continue;
@@ -1732,6 +1870,7 @@ int main(int argc, char **argv)
             if (k > 0 && memchr(c, 'q', (size_t)k))
                 break;
             term_resize();
+            sync_usage();
             dirty = true;
         }
         reqs_handle(fds, 2, n);

@@ -44,6 +44,24 @@ int64_t now_ms(void)
     return (int64_t)t.tv_sec * 1000 + t.tv_nsec / 1000000;
 }
 
+int clampi(int v, int lo, int hi)
+{
+    return v > hi ? (hi < lo ? lo : hi) : v < lo ? lo : v;
+}
+
+void human(double v, bool binary, char *out, size_t n)
+{
+    static const char *const si[] = {"B", "kB", "MB", "GB", "TB", "PB"};
+    static const char *const bi[] = {"B", "KiB", "MiB", "GiB", "TiB", "PiB"};
+    double k = binary ? 1024 : 1000;
+    int i = 0;
+    while (v >= k && i < 5) {
+        v /= k;
+        i++;
+    }
+    snprintf(out, n, i && v < 100 ? "%.1f%s" : "%.0f%s", v, (binary ? bi : si)[i]);
+}
+
 /* ---- Buf ---- */
 
 static void buf_reserve(Buf *b, size_t extra)
@@ -365,4 +383,19 @@ const char *json_str(const Json *j, const char *def)
 double json_num(const Json *j, double def)
 {
     return j && (j->type == J_NUM || j->type == J_BOOL) ? j->num : def;
+}
+
+Json *json_next_line(Buf *b, const char *key)
+{
+    char *nl;
+    while (b->len && (nl = memchr(b->p, '\n', b->len))) {
+        size_t k = (size_t)(nl - b->p) + 1;
+        *nl = 0;
+        Json *j = json_parse(b->p);
+        buf_consume(b, k);
+        if (json_get(j, key))
+            return j;
+        json_free(j);
+    }
+    return NULL;
 }
