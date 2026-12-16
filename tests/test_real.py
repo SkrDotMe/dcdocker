@@ -105,7 +105,7 @@ try:
         docker("run", "-d", "--name", f"dcdocker-test-{name}", *args, image, *cmd)
 
     project = ("--label", "com.docker.compose.project=dcdockertest")
-    run("web", *project, "-p", "18080:80", "-e", "GREETING=hei ä=ö", "-v", "dcdocker-test-data:/data",
+    run("web", *project, "-p", "18080:80", "-e", "GREETING=hello ä=ö", "-v", "dcdocker-test-data:/data",
         cmd=("sh", "-c", "trap 'exit 0' TERM; printf '\\033[32mgreen\\033[0m ä€😀\\n'; echo to-stderr >&2; "
              "i=0; while :; do i=$((i+1)); echo tick $i; sleep 0.5; done"))
     run("sick", *project, "--health-cmd", "false", "--health-interval", "1s", "--health-retries", "1",
@@ -130,7 +130,7 @@ try:
     keys("]")
     check("stats", lambda s: re.search(r"CPU +[\d.]+%  \(\d+ CPUs\)", s) and re.search(r"Memory +\S+iB / \S+iB", s))
     keys("]")
-    check("env", has("GREETING=hei ä=ö", "PATH=/usr/local/sbin"))
+    check("env", has("GREETING=hello ä=ö", "PATH=/usr/local/sbin"))
     keys("]")
     check("config", has("Id: " + docker("inspect", "-f", "{{.Id}}", "dcdocker-test-web")))
     keys("]")

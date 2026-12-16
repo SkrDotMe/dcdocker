@@ -1,27 +1,28 @@
 # dcdocker
 
-Docker-terminaalikäyttöliittymä C11:llä. Ainoa riippuvuus on libc: ei ncursesia,
-ei JSON- tai HTTP-kirjastoa eikä `docker`-komentoa.
+A Docker terminal UI written in C11. The only dependency is libc: no ncurses, no
+JSON or HTTP library, and no `docker` command needed.
 
     make            # dcdocker
-    make static     # dcdocker-static, yksi tiedosto ilman jaettuja kirjastoja
-    make test       # testit (python3, tmux ja gcc:n sanitizerit), ei vaadi Dockeria
-    make test-real  # testit oikeaa, tyhjää Docker-demonia vasten
+    make static     # dcdocker-static, a single file without shared libraries
+    make test       # tests (python3, tmux and gcc sanitizers), Docker not needed
+    make test-real  # tests against a real, empty Docker daemon
     sudo make install
 
-Käynnistys: `./dcdocker` tai `./dcdocker -H /polku/docker.sock`. Näppäimet näkee `?`:llä.
+Run `./dcdocker` or `./dcdocker -H /path/to/docker.sock`. Press `?` for the keys.
 
-| Tiedosto | Sisältö |
+| File | Contents |
 |---|---|
-| `src/main.c` | paneelit, näkymät, toiminnot, shell, pääsilmukka |
-| `src/term.c` | raakatila, piirto, ANSI-värit, näppäimet ja hiiri |
-| `src/docker.c` | HTTP/1.1-asiakas Unix-socketin yli |
-| `src/util.c` | puskurit ja JSON-jäsennin |
+| `src/main.c` | panels, views, actions, shell, main loop |
+| `src/term.c` | raw mode, drawing, ANSI colours, keys and mouse |
+| `src/docker.c` | HTTP/1.1 client over a Unix socket |
+| `src/util.c` | buffers and JSON parser |
 
-Rajoitukset: vain Unix-socket (ei TCP/TLS/SSH), terminaalin oletetaan olevan
-UTF-8, ja Compose-projekteille on vain start/stop/restart (ei up/down).
+Limitations: Unix sockets only (no TCP, TLS or SSH), the terminal is assumed to
+be UTF-8, and Compose projects can only be started, stopped and restarted (no
+up/down).
 
-Kokeilu ilman Dockeria:
+To try it without Docker:
 
     python3 tests/mock_docker.py /tmp/mock.sock &
     ./dcdocker -H /tmp/mock.sock

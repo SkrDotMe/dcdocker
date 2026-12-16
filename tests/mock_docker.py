@@ -132,7 +132,7 @@ class Handler(socketserver.StreamRequestHandler):
             return self.reply(None, 204)
         if what == "json":
             return self.reply(dict(Id=c["id"], Config=dict(
-                Tty=c["tty"], Env=["PATH=/usr/bin", "GREETING=hei ä=ö", "EMPTY="]),
+                Tty=c["tty"], Env=["PATH=/usr/bin", "GREETING=hello ä=ö", "EMPTY="]),
                 State=dict(Status=c["state"], Pid=42, OOMKilled=False), Mounts=[],
                 Args=["-c", "line1\nline2 ☃ \U0001F600"]))
         if what == "logs":
