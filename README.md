@@ -3,6 +3,10 @@
 A Docker terminal UI written in C11. The only dependency is libc: no ncurses, no
 JSON or HTTP library, and no `docker` command needed.
 
+![Container list, coloured logs and the usage panel](docs/logs.png)
+
+![CPU and memory graphs of one container](docs/stats.png)
+
     make            # dcdocker
     make static     # dcdocker-static, a single file without shared libraries
     make test       # tests (python3, tmux and gcc sanitizers), Docker not needed
