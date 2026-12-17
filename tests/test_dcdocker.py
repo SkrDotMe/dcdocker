@@ -88,7 +88,11 @@ check("port shown once", lambda s: s.count("8080>80/tcp") == 1)
 
 # usage panel
 check("usage panel, by CPU", lambda s: usage_rows(s) == ["shop-db-1", "noshell", "shop-web-1", "ttybox"]
-      or usage_rows(s) == ["shop-db-1", "shop-web-1", "noshell", "ttybox"])
+      or usage_rows(s) == ["shop-db-1", "shop-web-1", "noshell", "ttybox"], 2)
+world.load["ttybox"] = (8, 700)
+lists = world.lists
+check("order follows the load without listing", lambda s: usage_rows(s)[:1] == ["ttybox"] and world.lists - lists <= 1, 4.5)
+world.load["ttybox"] = (0.1, 700)
 check("usage numbers", lambda s: re.search(r"shop-db-1 +100\.0% █+ +\d+MiB █", s) and re.search(r"ttybox +2\.5% \S+ +7\d\dMiB █+", s))
 check("usage total", lambda s: re.search(r"total 15[23]% of 400%, [\d.]+(MiB|GiB) of 8\.0GiB", s))
 keys("m")

@@ -24,6 +24,7 @@ static Meter **meters; /* pointers, because requests refer to them */
 static int nmeters, cap;
 static int order;
 static bool changed;
+static int64_t sorted_at;
 static double host_cpus, host_mem;
 static int px, py, pw, ph, prows; /* as last drawn; ph is 0 if it was not */
 
@@ -61,10 +62,13 @@ Reading stats_read(const Json *j, CpuPrev *prev)
 
 /* ---- meters ---- */
 
+static void sort(void);
+
 static void on_data(Req *r, const char *p, size_t n)
 {
     Meter *m = r->ctx;
     Json *j;
+    bool first = !m->now.have_cpu;
     buf_add(&m->buf, p, n);
     while ((j = json_next_line(&m->buf, "cpu_stats"))) {
         Reading v = stats_read(j, &m->prev);
@@ -79,6 +83,9 @@ static void on_data(Req *r, const char *p, size_t n)
         m->any = true;
         changed = true;
     }
+    /* Not at every sample, or the rows would jump around too much. */
+    if ((first && m->now.have_cpu) || now_ms() - sorted_at >= 2000)
+        sort();
 }
 
 static void on_done(Req *r)
@@ -165,6 +172,7 @@ static void sort(void)
 {
     if (nmeters)
         qsort(meters, (size_t)nmeters, sizeof *meters, cmp);
+    sorted_at = now_ms();
     changed = true;
 }
 

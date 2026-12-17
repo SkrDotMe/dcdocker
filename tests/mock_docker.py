@@ -156,7 +156,7 @@ class Handler(socketserver.StreamRequestHandler):
             with w.lock:
                 w.stats_streams += 1
             try:
-                return self.stats(c, *w.load.get(c["name"], (1, 0)))
+                return self.stats(c, w)
             finally:
                 with w.lock:
                     w.stats_streams -= 1
@@ -223,12 +223,13 @@ class Handler(socketserver.StreamRequestHandler):
                 out(f"tick {n}\n")
         self.chunk(b"")
 
-    def stats(self, c, cpu, mem):
+    def stats(self, c, w):
         self.start(200, ["Transfer-Encoding: chunked"])
         total = system = 10 ** 15
         n = 0
         while c["state"] in ("running", "paused"):
             n += 1
+            cpu, mem = w.load.get(c["name"], (1, 0))
             total += int(cpu * 25 * 10 ** 7) if c["state"] == "running" else 0
             system += 4 * 10 ** 9
             self.chunk(json.dumps(dict(
