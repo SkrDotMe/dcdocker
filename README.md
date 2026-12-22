@@ -30,6 +30,18 @@ the bars compare the containers with each other. Memory turns red above 90% of
 the container's limit. Press `m` to change the order or to hide the panel, and
 click a row to select that container. It needs a window of about 75x23 or more.
 
+### Optional: libraries for testing
+
+**You can skip this.** Building with `make`, installing and using dcdocker do not need it.
+Only `make test`, `make test-real` and `make debug` use AddressSanitizer and
+UndefinedBehaviorSanitizer, which look for memory errors. If the linker then says
+`cannot find libasan.so`, install them:
+
+| System | Command |
+|---|---|
+| Fedora, RHEL, Rocky, Alma | `sudo dnf install libasan libubsan` |
+| Debian, Ubuntu | `sudo apt install build-essential`, which has them |
+
 ## Themes
 
 | Theme | |
