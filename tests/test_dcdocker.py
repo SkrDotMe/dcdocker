@@ -80,7 +80,7 @@ def usage_rows(s):
 
 tmux("kill-server")
 tmux("new-session", "-d", "-s", "t", "-x", "130", "-y", "40",
-     f"TERM=tmux-256color {binary} -H {sock} 2>{log}; echo exit=$?; sleep 60")
+     f"env -u XDG_CONFIG_HOME -u NO_COLOR HOME={tmp} TERM=tmux-256color COLORTERM=truecolor {binary} -H {sock} 2>{log}; echo exit=$?; sleep 60")
 
 check("lists", has("shop-web-1", "shop-db-1", "old-job", "nginx:latest", "ghcr.io/acme/app:v1",
                    "<none> 222222222222", "shop_data", "shop_default", "2/2 running", "8080>80/tcp", "99.1-mock"))
@@ -262,6 +262,36 @@ world.containers += [mock_docker.container(f"{i:08x}", f"extra-{i:02}", "alpine"
 check("many containers", lambda s: re.search(r"\+ \d\d more +\d+\.\d%|\+ \d\d more +\d+%", s) and world.stats_streams >= 44, 12)
 del world.containers[-40:]
 check("and gone again", lambda s: "more" not in s and world.stats_streams <= 5, 12)
+
+# themes
+def colors(*codes):
+    return lambda _: all(c in tmux("capture-pane", "-e", "-p", "-t", "t") for c in codes)
+
+
+def config(program):
+    try:
+        return open(f"{tmp}/.config/{program}/config").read()
+    except FileNotFoundError:
+        return None
+
+
+NORD = "48;2;46;52;64"
+check("no theme at first", lambda s: not colors("48;2;")(s))
+keys("t", "Down", "Down")
+check("the theme shows at once", lambda s: "Theme: nord" in s and colors(NORD)(s))
+keys("Escape")
+check("Esc brings the old one back", lambda s: "Theme:" not in s and not colors("48;2;")(s))
+keys("t", "Down", "Down", "Enter")
+check("the theme is saved", lambda s: "Theme nord, saved" in s and config("dcdocker") == "theme = nord\n")
+check("nothing is shared unasked", lambda s: config("dc") is None)
+os.makedirs(f"{tmp}/.config/dc")
+os.remove(f"{tmp}/.config/dcdocker/config")
+open(f"{tmp}/.config/dc/config", "w").write("theme = nord\n")
+keys("t", "Up", "Enter")
+check("saved for all", lambda s: "saved for all" in s and config("dc") == "theme = midnight\n" and config("dcdocker") is None)
+keys("F1")
+check("F1 is help", has("choose a colour theme"))
+keys("Escape")
 
 # the daemon goes away and comes back
 keys("2")
