@@ -272,7 +272,7 @@ void usage_draw(int x, int y, int w, int h, const char *selected)
     char t[128], a[32], b[32];
     scr_box(x, y, w, h, frame);
     int used = scr_text(x + 2, y, w - 4, order == BY_CPU ? "Usage by CPU" : "Usage by memory",
-                        (Style){.fg = COL(2), .attr = A_BOLD});
+                        (Style){.fg = C_FOCUS, .attr = A_BOLD});
     human(sum_mem, true, a, sizeof a);
     human(host_mem, true, b, sizeof b);
     if (host_mem > 0 && host_cpus > 0)

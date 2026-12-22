@@ -9,6 +9,8 @@
 #include <termios.h>
 #include <unistd.h>
 
+#define DCKIT_IMPLEMENTATION
+#include "dckit.h"
 #include "util.h"
 
 typedef struct {
@@ -18,7 +20,11 @@ typedef struct {
 } Cell;
 
 int term_w, term_h;
+bool term_mouse = true;
 
+static const struct dk_theme *theme; /* NULL: the 16 colours of the terminal */
+static int bits = 4;
+static bool paint;
 static struct termios saved;
 static bool raw, fullscreen;
 static Cell *cur, *prev;
@@ -66,7 +72,9 @@ void term_resize(void)
 void term_resume(void)
 {
     /* alternate screen, hidden cursor, clicks + wheel, bracketed paste */
-    write_str("\x1b[?1049h\x1b[?25l\x1b[?1000h\x1b[?1006h\x1b[?2004h");
+    write_str("\x1b[?1049h\x1b[?25l\x1b[?2004h");
+    if (term_mouse)
+        write_str("\x1b[?1000h\x1b[?1006h");
     fullscreen = true;
     term_resize();
 }
@@ -407,21 +415,102 @@ static void emit_color(uint32_t c, int base)
         buf_fmt(&out, ";%d;5;%u", base + 8, v);
 }
 
-static void emit_style(Style s)
+void term_theme(const struct dk_theme *t, int depth, bool background)
+{
+    theme = t && t->kind != DK_DEFAULT && t->kind != DK_TERMINAL && depth >= 8 ? t : NULL;
+    bits = depth;
+    paint = background;
+    redraw_all = true;
+}
+
+/* A palette colour in the theme. Containers use them in their output too. */
+static uint32_t theme_color(unsigned n, bool bg)
+{
+    static const uint8_t role[8] = {DK_DIM, DK_BAD, DK_GOOD, DK_WARN, DK_S3, DK_S4, DK_S1, DK_TEXT};
+    const uint32_t *c = theme->c;
+    if (n == 15)
+        return c[DK_BRIGHT];
+    if (bg && n % 8 == 0)
+        return c[n ? DK_LINE : DK_PANEL];
+    n %= 8;
+    /* the series are made for charts: too pale for text on white */
+    if (theme->kind == DK_LIGHT && n >= 4 && n <= 6)
+        return dk_mix(c[role[n]], c[DK_BRIGHT], 0.4);
+    return c[role[n]];
+}
+
+static void emit_theme(uint32_t rgb, bool bg)
+{
+    char b[32];
+    buf_fmt(&out, "\x1b[%sm", dk_sgr(b, sizeof b, rgb, bg, bits));
+}
+
+static void emit_style_attr(uint8_t attr)
 {
     buf_str(&out, "\x1b[0");
-    if (s.attr & A_BOLD)
+    if (attr & A_BOLD)
         buf_str(&out, ";1");
-    if (s.attr & A_DIM)
+    if (attr & A_DIM)
         buf_str(&out, ";2");
-    if (s.attr & A_ITALIC)
+    if (attr & A_ITALIC)
         buf_str(&out, ";3");
-    if (s.attr & A_UNDER)
+    if (attr & A_UNDER)
         buf_str(&out, ";4");
-    if (s.attr & A_REV)
+    if (attr & A_REV)
         buf_str(&out, ";7");
-    emit_color(s.fg, 30);
-    emit_color(s.bg, 40);
+}
+
+/* Text and background go in sequences of their own, because tmux passes over
+ * those longer than 64 bytes. */
+static void emit_themed(Style s)
+{
+    const uint32_t *c = theme->c;
+    bool dim = s.attr & A_DIM && !s.fg, plain = s.fg >> 24 == 1 && (s.fg & 255) < 16;
+    if (dim)
+        s.attr &= (uint8_t)~A_DIM;
+    emit_style_attr(s.attr);
+    buf_str(&out, "m");
+    if (!s.fg)
+        emit_theme(c[s.bg == C_SEL ? DK_SEL_FG : s.bg == COL(7) || s.bg == COL(15) ? DK_BG
+                   : dim ? DK_DIM : s.attr & A_BOLD ? DK_BRIGHT : DK_TEXT], false);
+    else if (s.fg == C_FOCUS)
+        emit_theme(c[DK_ACCENT], false);
+    else if (s.fg == COL(0) && s.bg)
+        emit_theme(c[theme->kind == DK_LIGHT ? DK_BRIGHT : DK_BG], false);
+    else if (plain)
+        emit_theme(theme_color(s.fg & 255, false), false);
+    else {
+        buf_str(&out, "\x1b[39");
+        emit_color(s.fg, 30);
+        buf_str(&out, "m");
+    }
+    if (!s.bg) {
+        if (paint)
+            emit_theme(c[DK_BG], true);
+    } else if (s.bg == C_SEL || s.bg == C_SEL2)
+        emit_theme(c[s.bg == C_SEL ? DK_SEL_BG : DK_LINE], true);
+    else if (s.bg >> 24 == 1 && (s.bg & 255) < 16)
+        emit_theme(theme_color(s.bg & 255, true), true);
+    else {
+        buf_str(&out, "\x1b[49");
+        emit_color(s.bg, 40);
+        buf_str(&out, "m");
+    }
+}
+
+static void emit_style(Style s)
+{
+    if (theme) {
+        emit_themed(s);
+        return;
+    }
+    if (!bits) { /* no colours: show the selected row in another way */
+        s.attr |= s.bg == C_SEL2 ? A_UNDER : s.bg ? A_REV : 0;
+        s.fg = s.bg = 0;
+    }
+    emit_style_attr(s.attr);
+    emit_color(s.fg == C_FOCUS ? COL(2) : s.fg, 30);
+    emit_color(s.bg == C_SEL ? COL(4) : s.bg == C_SEL2 ? COL(8) : s.bg, 40);
     buf_str(&out, "m");
 }
 
@@ -459,6 +548,7 @@ static bool cell_eq(const Cell *a, const Cell *b)
 void scr_flush(void)
 {
     Style st = {0};
+    bool plain = !theme; /* the style after a reset is the empty one */
     buf_reset(&out);
     buf_str(&out, redraw_all ? "\x1b[0m\x1b[2J" : "\x1b[0m");
     size_t empty = out.len;
@@ -474,7 +564,8 @@ void scr_flush(void)
                 continue;
             if (at != x)
                 buf_fmt(&out, "\x1b[%d;%dH", y + 1, x + 1);
-            if (!style_eq(st, cur[i].st)) {
+            if (!plain || !style_eq(st, cur[i].st)) {
+                plain = true;
                 st = cur[i].st;
                 emit_style(st);
             }
@@ -536,10 +627,11 @@ static size_t parse_csi(const char *p, size_t len, Event *e, bool *paste)
     case 'H': e->key = K_HOME; break;
     case 'F': e->key = K_END; break;
     case 'Z': e->key = K_BTAB; break;
+    case 'P': e->key = K_F1; break;
     case '~':
         a = atoi(p + 2);
         e->key = a == 1 || a == 7 ? K_HOME : a == 4 || a == 8 ? K_END
-               : a == 5 ? K_PGUP : a == 6 ? K_PGDN : a == 3 ? K_DEL : K_NONE;
+               : a == 5 ? K_PGUP : a == 6 ? K_PGDN : a == 3 ? K_DEL : a == 11 ? K_F1 : K_NONE;
         if (a == 200 || a == 201)
             *paste = a == 200;
         break;

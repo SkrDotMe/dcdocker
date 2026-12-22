@@ -13,6 +13,7 @@
 #include <sys/socket.h>
 #include <unistd.h>
 
+#include "dckit.h"
 #include "docker.h"
 #include "term.h"
 #include "usage.h"
@@ -115,7 +116,7 @@ static char msg[256];
 static bool msg_err;
 static int64_t msg_until;
 
-enum { MODE_NORMAL, MODE_CONFIRM, MODE_FILTER, MODE_HELP };
+enum { MODE_NORMAL, MODE_CONFIRM, MODE_FILTER, MODE_HELP, MODE_THEME };
 static int mode;
 
 enum { V_START, V_STOP, V_RESTART, V_PAUSE, V_UNPAUSE, V_KILL, V_REMOVE, V_PRUNE };
@@ -132,13 +133,16 @@ static struct {
     char text[256];
 } pending;
 
+static struct dk_config shared; /* settings of all dc programs */
+static int theme, theme_was, color_bits;
+
 static const char *sock;
 static char version[64];
 static double api_version;
 static int sig_pipe[2];
 
 static const Style S_NORMAL = {0}, S_DIM = {.attr = A_DIM}, S_BOLD = {.attr = A_BOLD},
-                   S_FOCUS = {.fg = COL(2), .attr = A_BOLD}, S_RED = {.fg = COL(1)},
+                   S_FOCUS = {.fg = C_FOCUS, .attr = A_BOLD}, S_RED = {.fg = COL(1)},
                    S_GREEN = {.fg = COL(2)}, S_YELLOW = {.fg = COL(3)},
                    S_CYAN = {.fg = COL(6)};
 
@@ -1247,7 +1251,7 @@ static void draw_panel(int idx, int x, int y, int w, int h)
 {
     Panel *p = &panels[idx];
     bool focus = idx == cur && !in_main;
-    Style bs = focus ? S_FOCUS : idx == cur ? S_GREEN : S_DIM;
+    Style bs = focus ? S_FOCUS : idx == cur ? (Style){.fg = C_FOCUS} : S_DIM;
     char t[160];
     p->x = x;
     p->y = y;
@@ -1273,7 +1277,7 @@ static void draw_panel(int idx, int x, int y, int w, int h)
     for (int i = 0; i < rows && p->top + i < p->nvis; i++) {
         const Item *it = &p->v[p->vis[p->top + i]];
         bool sel = p->top + i == p->sel;
-        uint32_t bg = sel && idx == cur ? (focus ? COL(4) : COL(8)) : 0;
+        uint32_t bg = sel && idx == cur ? (focus ? C_SEL : C_SEL2) : 0;
         Style base = {.bg = bg, .attr = sel && idx == cur ? A_BOLD : 0};
         int ry = y + 1 + i, cx = x + 1, left = iw;
         scr_fill(cx, ry, iw, 1, base);
@@ -1361,7 +1365,7 @@ static void draw_main(int x, int y, int w, int h)
         if (i)
             cx += scr_text(cx, y, x + w - 1 - cx, " - ", bs);
         cx += scr_text(cx, y, x + w - 1 - cx, tab_names[cur][i],
-                       on ? (Style){.fg = COL(2), .attr = A_BOLD | A_UNDER} : S_NORMAL);
+                       on ? (Style){.fg = C_FOCUS, .attr = A_BOLD | A_UNDER} : S_NORMAL);
     }
     Item *it = cur_item();
     if (it && cx + 6 < x + w) {
@@ -1444,7 +1448,9 @@ static const char *const help[] = {
     "b                prune: remove everything unused (asks first)",
     "e                hide or show stopped containers",
     "m                usage panel: by CPU, by memory, hidden",
+    "t                choose a colour theme",
     "R                refresh now",
+    "?, F1            this help",
     "q, Ctrl-C        quit",
 };
 
@@ -1475,6 +1481,12 @@ static void draw_status(int y)
         n += scr_text(n, y, term_w - n, panels[cur].filter, S_BOLD);
         scr_put(n, y, ' ', (Style){.attr = A_REV});
         scr_text(n + 2, y, term_w - n - 2, "Enter: keep  Esc: clear", S_DIM);
+        return;
+    }
+    if (mode == MODE_THEME) {
+        int n = scr_text(0, y, term_w, " Theme: ", S_FOCUS);
+        n += scr_text(n, y, term_w - n, dk_theme_get(theme)->name, S_BOLD);
+        scr_text(n + 2, y, term_w - n - 2, "arrows: choose  Enter: keep  Esc: cancel", S_DIM);
         return;
     }
     int right = snprintf(t, sizeof t, "%s%s  dcdocker " VERSION " ", version[0] ? "Docker " : "",
@@ -1646,6 +1658,34 @@ static void filter_key(int k)
     dirty = true;
 }
 
+static void show_theme(int i)
+{
+    theme = i;
+    term_theme(dk_theme_get(i), color_bits, shared.background != 0);
+    dirty = true;
+}
+
+static void theme_key(int k)
+{
+    int n = dk_theme_count();
+    char path[4096], how[100];
+    switch (k) {
+    case 't': case 'j': case K_DOWN: case K_RIGHT: show_theme((theme + 1) % n); break;
+    case 'T': case 'k': case K_UP: case K_LEFT: show_theme((theme + n - 1) % n); break;
+    case '\r': {
+        mode = MODE_NORMAL;
+        dk_own_path(path, sizeof path, "dcdocker");
+        bool bad = dk_save_theme(path, dk_theme_get(theme)->name, how, sizeof how);
+        message(bad, "Theme %s, %s", dk_theme_get(theme)->name, how);
+        break;
+    }
+    case 'q': case 0x1b: case CTRL('c'):
+        mode = MODE_NORMAL;
+        show_theme(theme_was);
+        break;
+    }
+}
+
 static void handle_key(const Event *e)
 {
     int k = e->key;
@@ -1664,6 +1704,10 @@ static void handle_key(const Event *e)
         dirty = true;
         if (k == 'y' || k == 'Y')
             run_action(pending.panel, pending.verb, pending.id, pending.name, pending.force);
+        return;
+    }
+    if (mode == MODE_THEME) {
+        theme_key(k);
         return;
     }
     if (mode == MODE_HELP) {
@@ -1710,7 +1754,8 @@ static void handle_key(const Event *e)
             select_row(panels[cur].nvis - 1);
         break;
     case '/': in_main = false; mode = MODE_FILTER; set_filter(""); break;
-    case '?': mode = MODE_HELP; dirty = true; break;
+    case 't': theme_was = theme; mode = MODE_THEME; dirty = true; break;
+    case '?': case K_F1: mode = MODE_HELP; dirty = true; break;
     case 'R': refresh_all(); break;
     case 'e':
         hide_stopped = !hide_stopped;
@@ -1738,14 +1783,30 @@ static void on_signal(int s)
     errno = e;
 }
 
+/* The names of the themes, in lines of at most 78 columns. */
+static void theme_names(FILE *f)
+{
+    int col = 0;
+    for (int i = 0; i < dk_theme_count(); i++) {
+        const char *name = dk_theme_get(i)->name;
+        int n = (int)strlen(name) + 2;
+        if (col + n > 76)
+            col = 0;
+        fprintf(f, "%s%s%s", col ? " " : i ? "\n  " : "  ", name, i + 1 < dk_theme_count() ? "," : "\n");
+        col += n;
+    }
+}
+
 static void usage(FILE *f)
 {
-    fputs("usage: dcdocker [-H socket]\n\n"
+    fputs("usage: dcdocker [-H socket] [--theme NAME]\n\n"
           "  -H, --host PATH   Docker socket (default: $DOCKER_HOST, then\n"
           "                    /var/run/docker.sock and the rootless locations)\n"
+          "      --theme NAME  colour theme, for this time\n"
           "  -v, --version     print the version\n"
           "  -h, --help        print this help\n\n"
-          "Press ? inside the program for the keys.\n", f);
+          "Press ? inside the program for the keys, and t to choose a theme:\n", f);
+    theme_names(f);
 }
 
 static void timers(int64_t now)
@@ -1796,10 +1857,17 @@ static int64_t next_wake(int64_t now, int64_t last_draw)
 int main(int argc, char **argv)
 {
     const char *host = NULL;
-    char err[256];
+    char err[256], path[4096], name[64];
+    int asked = -1;
+    dk_load(&shared);
     for (int i = 1; i < argc; i++) {
         if ((!strcmp(argv[i], "-H") || !strcmp(argv[i], "--host")) && i + 1 < argc) {
             host = argv[++i];
+        } else if (!strcmp(argv[i], "--theme") && i + 1 < argc) {
+            if ((asked = dk_theme_find(argv[++i])) < 0) {
+                fprintf(stderr, "dcdocker: there is no theme called %s, see --help\n", argv[i]);
+                return 2;
+            }
         } else if (!strcmp(argv[i], "-v") || !strcmp(argv[i], "--version")) {
             puts("dcdocker " VERSION);
             return 0;
@@ -1836,6 +1904,13 @@ int main(int argc, char **argv)
     for (size_t i = 0; i < sizeof sigs / sizeof *sigs; i++)
         sigaction(sigs[i], &sa, NULL);
     signal(SIGPIPE, SIG_IGN);
+    dk_own_path(path, sizeof path, "dcdocker");
+    int own = dk_get(path, "theme", name, sizeof name) ? dk_theme_find(name) : -1;
+    color_bits = dk_color_bits();
+    if (color_bits && shared.color >= 0) /* NO_COLOR goes before the settings */
+        color_bits = shared.color;
+    term_mouse = shared.mouse != 0;
+    show_theme(asked >= 0 ? asked : own >= 0 ? own : shared.theme >= 0 ? shared.theme : 0);
     if (!term_init()) {
         fputs("dcdocker: this program needs a terminal\n", stderr);
         return 1;

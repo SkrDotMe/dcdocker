@@ -11,6 +11,11 @@
 /* Colours: 0 = terminal default, otherwise COL(palette index) or RGB(value). */
 #define COL(n) (0x01000000u | (uint32_t)(n))
 #define RGB(v) (0x02000000u | (uint32_t)(v))
+/* Colours that only a theme tells apart: the panel in use, the selected row,
+ * and the selected row while the right-hand side has the focus. */
+#define C_FOCUS 0x03000000u
+#define C_SEL 0x03000001u
+#define C_SEL2 0x03000002u
 enum { A_BOLD = 1, A_DIM = 2, A_ITALIC = 4, A_UNDER = 8, A_REV = 16 };
 
 typedef struct {
@@ -21,7 +26,7 @@ typedef struct {
 enum {
     K_NONE = 0x110000, /* above all Unicode code points */
     K_UP, K_DOWN, K_LEFT, K_RIGHT, K_HOME, K_END, K_PGUP, K_PGDN, K_DEL,
-    K_BTAB, K_CLICK, K_WHEELUP, K_WHEELDOWN
+    K_BTAB, K_F1, K_CLICK, K_WHEELUP, K_WHEELDOWN
 };
 #define CTRL(c) ((c) & 31)
 
@@ -32,6 +37,11 @@ typedef struct {
 } Event;
 
 extern int term_w, term_h;
+extern bool term_mouse; /* set before term_init */
+
+struct dk_theme;
+/* Bits is 0, 4, 8 or 24. Background: paint that of the theme. */
+void term_theme(const struct dk_theme *t, int bits, bool background);
 
 bool term_init(void);    /* false if stdin/stdout is not a terminal */
 void term_suspend(void); /* leave the full-screen view, stay in raw mode */
