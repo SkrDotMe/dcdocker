@@ -27,7 +27,10 @@ test-real: debug
 install: dcdocker
 	install -Dm755 dcdocker $(DESTDIR)$(PREFIX)/bin/dcdocker
 
+uninstall:
+	rm -f $(DESTDIR)$(PREFIX)/bin/dcdocker
+
 clean:
 	rm -f dcdocker dcdocker-static dcdocker-debug
 
-.PHONY: static debug test test-real install clean
+.PHONY: static debug test test-real install uninstall clean
